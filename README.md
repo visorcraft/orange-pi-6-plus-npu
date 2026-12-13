@@ -1,8 +1,8 @@
 # NPU Driver Guide — Orange Pi 6 Plus (CIX CD8180 / Zhouyi V3)
 
-*Last updated: 2026-02-10*
-*Status: Driver loaded, 3 models running on NPU — CLIP text/visual + YOLOv8n object detection*
-*Tested on: Armbian 26.2.0-trunk.410, kernel 6.18.9-current-arm64*
+*Last updated: 2026-12-13*
+*Status: 6.18.9 driver loads and runs CLIP plus YOLOv8n. Kernel 7.1 and 7.3 compatibility fixes are in `driver/` and still need an on-hardware load test from this tree.*
+*Tested on: Armbian kernel 6.18.9-current-arm64 (models). Linux 7.1.12-cix and 7.3 were tested by kaosbeat on his tree before this port.*
 
 ## Attribution
 
@@ -11,8 +11,9 @@ This driver is based on the **ARM China Zhouyi AIPU kernel driver** from:
 - **Original source:** [orangepi-xunlong/component_cix-current](https://github.com/orangepi-xunlong/component_cix-current) (`cix_opensource/npu/npu_driver/driver/`)
 - **Original authors:** Copyright (c) 2023-2024 Arm Technology (China) Co. Ltd.
 - **License:** GPL-2.0 (see [LICENSE](LICENSE))
+- **Kernel 7.1 and 7.3 port:** Kasper Jordaens ([`kaosbeat`](https://github.com/kaosbeat)), tested on Linux 7.1.12-cix and 7.3. Upstream write-up: [component_cix-current#2](https://github.com/orangepi-xunlong/component_cix-current/pull/2) and [#3](https://github.com/orangepi-xunlong/component_cix-current/pull/3), tracked here as [issue #1](https://github.com/visorcraft/orange-pi-6-plus-npu/issues/1).
 
-This repository contains the original driver source with **6 patches** applied for compatibility with mainline Armbian kernel 6.18.9 (arm64). All modifications are documented below. No proprietary code is included.
+This repository contains the original driver source with **6 patches** for mainline Armbian kernel 6.18.9 (arm64), plus the 7.1 and 7.3 compatibility fixes below. All modifications are documented. No proprietary code is included.
 
 ---
 
@@ -138,7 +139,7 @@ For the inference API, model loading, and code examples, see [INFERENCE.md](INFE
 - **NPU:** ARM China Zhouyi Z3 (codename "Compass"), platform "SKY1"
 - **NPU Config:** 1 partition, 1 cluster, 3 cores, 4 TECs per core (12 tensor execution channels)
 - **ACPI Device:** `CIXH4000:00` (IOMMU group 9)
-- **Kernel tested:** Armbian 6.18.9-current-arm64 (trunk.410)
+- **Kernel tested:** Armbian 6.18.9-current-arm64 (trunk.410). Source also targets Linux 7.1 and 7.3 (see below).
 
 ## Source Repos
 
@@ -361,6 +362,27 @@ module_exit(aipu_exit);
 
 This is technically optional (the Makefile rewrite in Step 2 fixes the root cause of `init_module` being missing), but it's good practice for debugging.
 
+## Kernel 7.1 and 7.3
+
+Kasper Jordaens (`kaosbeat`) built and ran this driver on Linux 7.1.12-cix, then updated it for 7.3. Those changes are ported here from [component_cix-current#2](https://github.com/orangepi-xunlong/component_cix-current/pull/2) and [#3](https://github.com/orangepi-xunlong/component_cix-current/pull/3). Upstream keeps the driver under `cix_opensource/npu/npu_driver/driver/`. This repository keeps it under `driver/`.
+
+The fixes are already applied. Do not re-apply them on top of this tree. The out-of-tree `driver/Makefile` (including its copyright header), the `MODULE_IMPORT_NS("DMA_BUF")` string in `aipu_dma_buf.c`, and the 6.4+ IOVA bypass in `aipu_mm.c` are the 6.18.9 versions and were not replaced.
+
+### Changes
+
+- **`driver/armchina-npu/aipu_irq.c`:** drop `IRQF_ONESHOT`. The top half is a hardirq and the bottom half is a workqueue, not a threaded IRQ. Kernel 6.19 and later, including 7.1 and 7.3, warn on `IRQF_ONESHOT` without a thread function. `IRQF_SHARED` stays. On 6.18.9 the flag did not mask the line for that workqueue, so dropping it does not change the working 6.18.9 path.
+- **`driver/armchina-npu/aipu_mm.c`:** `aipu_mm_hold_tcb_buf_free()` and `tensor_dcache_inval_poc()` are `static`. They are private to this file, and kernel builds treat a missing prototype as an error. The IOVA guard is unchanged.
+- **`driver/armchina-npu/sky1/sky1.c`:** `pm_runtime_put()` returns `int` on 6.18 and `void` on 7.1 and 7.3, so call sites no longer read it. `sky1_npu_runtime_suspend()` returns 0 after putting the cores. On 6.18 that also fixes a real bug: `pm_runtime_put()` returns 1 when the usage count hits 0, and the PM core treats any non-zero `runtime_suspend` return as failure. Idle suspend can therefore succeed on 6.18.9, where it used to be rejected. Resume is `sky1_npu_runtime_resume()`. Confirm on hardware that the NPU comes back after idle.
+- **`pm_runtime_get_sync()`** still returns `int`. On failure the wrapper calls `pm_runtime_put_noidle()` so a failed get does not leak a usage count. On success it returns 0 instead of the positive resume count.
+- **ACPI probe and remove:** `pd_core_pm_enabled[]` in `driver/armchina-npu/include/cix_sky1_soc.h` records which core devices this driver enabled for runtime PM. Only those are disabled later. A second `pm_runtime_enable()` warns "Unbalanced pm_runtime_enable" on 7.x, where ACPI may already have enabled the device. Probe checks `bus_find_device_by_fwnode()` and `dev_pm_domain_attach()`, requires one domain per core, and holds the `bus_find` reference until remove (`put_device`). `fwnode_for_each_child_node()` references are dropped on `break` and on error. Failed probe uses `pm_runtime_put_noidle()` so it does not run `runtime_suspend` against a half-initialized AIPU. Remove drops each core's runtime PM usage count with `pm_runtime_put_noidle()` before detach, because disabling the parent skips the `runtime_suspend` callback that would have put those cores. It then splits the ACPI path from the device-tree `sky1_npu_detach_pd()` path. `core_mask` 0x0 and 0x2 still return success before private data exists; remove tolerates that.
+- **Debug log:** the `armchina_aipu_probe done` `dev_err` (a TODO debug print on the success path) is removed. The expected dmesg in Step 6 does not include it.
+
+### 6.18.9 caveats
+
+- `dev_pm_domain_attach(dev, true)` is unchanged. Before 6.17, `true` meant "power the domain on". From 6.17 the argument is a flag word, and `true` (1) is `PD_FLAG_NO_DEV_LINK`, not `PD_FLAG_ATTACH_POWER_ON`. 6.18.9, 7.1, and 7.3 were brought up with this call. `pm_runtime_resume_and_get()` after attach is what powers the cores. Do not change that argument without a hardware pass.
+- Because `runtime_suspend` now returns 0, an idle NPU may actually suspend on 6.18.9. That path needs an on-hardware test. kaosbeat tested 7.1 and 7.3 on his tree. This repository's 6.18.9 model runs predate the suspend return-value fix.
+- Devfreq stays compiled out (`CONFIG_ENABLE_DEVFREQ` is not set). The devfreq remove path is only called after a successful init, so a failed init does not call remove on a half-built OPP table.
+
 ## Step 4: Build
 
 ```bash
@@ -494,7 +516,8 @@ LD_LIBRARY_PATH=/usr/share/cix/lib ./test_noe
 - **No BTF:** Skipped due to missing vmlinux. Doesn't affect functionality.
 - **Python NOE wheel:** Requires Python 3.11-3.12, won't install on 3.13+. C library works fine.
 - **llama.cpp:** Prebuilt binary is CPU-only. NPU backend needs separate build.
-- **Kernel version locked:** Module must be rebuilt when kernel updates (standard for out-of-tree modules).
+- **Kernel version locked:** Module must be rebuilt when kernel updates (standard for out-of-tree modules). 7.1 and 7.3 support is in the source. Load and inference on those kernels still need to be confirmed from this tree on the board.
+- **Idle suspend on 6.18.9:** `runtime_suspend` can now succeed. Re-test `/dev/aipu` after the device has been idle, not only immediately after `modprobe`.
 
 ## Running Models
 
@@ -524,6 +547,9 @@ Check `nm aipu.ko | grep init_module`. If missing, the Makefile wasn't rewritten
 
 ### insmod crashes with kernel oops in reserve_iova
 Patch 4 (IOVA bypass) wasn't applied. The crashed module will be stuck — reboot required.
+
+### Boot warning: IRQF_ONESHOT without a threaded handler
+The 7.1 port drops `IRQF_ONESHOT` in `aipu_irq.c`. Rebuild and reload `aipu.ko` so the old flag is not still in the installed module.
 
 ### modpost errors about DMA_BUF namespace
 Apply Patch 5 (raw modinfo entries). The `MODULE_IMPORT_NS` macro doesn't work correctly for multi-file out-of-tree modules in kernel 6.18.

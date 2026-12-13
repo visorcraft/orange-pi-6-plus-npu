@@ -63,12 +63,15 @@ struct aipu_irq_object *aipu_create_irq_object(struct device *dev, u32 irqnum, v
 
 	INIT_WORK(&irq_obj->work, aipu_irq_handler_bottom_half);
 
-	/**
-	 * Flag IRQF_ONESHOT is used when sharing interrupts with other devices using thread_irq.
-	 * Remove it if you have no such a usage scenario.
+	/*
+	 * Hardirq handler only; the bottom half is a workqueue, not a
+	 * threaded IRQ. IRQF_ONESHOT without a thread function warns on
+	 * kernel 6.19 and later (including 7.1 and 7.3) and does not keep
+	 * the line masked for that workqueue. IRQF_SHARED stays for the
+	 * shared ACPI interrupt.
 	 */
 	ret = request_irq(irqnum, aipu_irq_handler_upper_half,
-			  IRQF_ONESHOT | IRQF_SHARED | IRQF_PROBE_SHARED,
+			  IRQF_SHARED | IRQF_PROBE_SHARED,
 			  description, irq_obj->dev);
 	if (ret) {
 		dev_err(dev, "request_irq failed: irqnum %u, ret %d", irqnum, ret);
