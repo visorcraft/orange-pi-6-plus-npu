@@ -3,6 +3,7 @@
 #ifndef __CIX_SKY1_SOC_H__
 #define __CIX_SKY1_SOC_H__
 
+#include <linux/types.h>
 #include <linux/reset.h>
 #include <linux/clk.h>
 #include <linux/devfreq.h>
@@ -12,6 +13,8 @@
 #define CIX_NPU_PD_MAX_NUM				(3)
 struct cix_aipu_priv {
 	struct device *pd_core[CIX_NPU_PD_MAX_NUM];
+	/* True when this driver called pm_runtime_enable() on pd_core[i]. */
+	bool pd_core_pm_enabled[CIX_NPU_PD_MAX_NUM];
 	struct device_link *link;
 	struct device *opp_pmdomain;
 	struct device_link *opp_dl;
